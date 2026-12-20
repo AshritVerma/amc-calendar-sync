@@ -116,4 +116,16 @@ const fx = [1, 2, 3, 4].map(i => JSON.parse(fs.readFileSync(path.join(__dirname,
   console.log(ctx.__logs.join('\n'));
   assert.equal(events.filter(e => e.status !== 'cancelled').length, 1);
 }
+// 5) Cancel and rebook the same showing: Gmail's event is not removed for the cancelled order.
+{
+  const gmail = { id: 'g2', eventType: 'fromGmail', status: 'confirmed', summary: 'Wild Horse Nine', start: { dateTime: '2026-12-16T16:30:00-05:00' } };
+  const rebook = { ...fx[1], date: '2026-12-12T10:00:00Z', subject: fx[1].subject.replace('1300000002', '1300000009'), html: fx[1].html.split('1300000002').join('1300000009') };
+  const cancelOld = { ...fx[2], date: '2026-12-12T09:00:00Z', html: fx[2].html.split('1300000003').join('1300000002').split('Avengers: Doomsday').join('Wild Horse Nine').split('12/22/2026 22:15').join('12/16/2026 16:30') };
+  const { ctx, events } = makeEnv([fx[1], cancelOld, rebook], '2026-12-12T12:00:00Z', [gmail]);
+  ctx.CONFIG.REMOVE_GMAIL_EVENTS = true; ctx.CONFIG.RUNTIME_OVERRIDES['Wild Horse Nine'] = 118;
+  ctx.syncAmc();
+  console.log(ctx.__logs.join('\n'));
+  const mine = events.filter(e => e.status !== 'cancelled' && e.eventType === 'default');
+  assert.equal(mine.length, 1); assert.equal(mine[0].extendedProperties.private.amcOrder, '1300000009');
+}
 console.log('\nALL TESTS PASSED');

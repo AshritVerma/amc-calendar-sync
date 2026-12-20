@@ -91,10 +91,17 @@ function syncAmc() {
     const now = Date.now();
     const log = [];
 
+    // Showings that still have a live booking (e.g. after cancelling and rebooking new seats).
+    const live = {};
+    Object.keys(orders).forEach(function (n) {
+      const o = orders[n];
+      if (o.booking && !isCancelled_(o)) live[showKey_(o.booking)] = true;
+    });
+
     Object.keys(orders).forEach(function (orderNo) {
       const o = orders[orderNo];
       if (isCancelled_(o)) {
-        removeOrder_(calId, tz, orderNo, o, log);
+        removeOrder_(calId, tz, orderNo, o, live, log);
       } else if (o.booking && o.booking.startMs > now - 6 * 3600 * 1000) {
         ensureEvent_(calId, tz, o.booking, log);
       }
@@ -240,7 +247,7 @@ function ensureEvent_(calId, tz, b, log) {
       reminders: { useDefault: true },
       extendedProperties: { private: { amcOrder: b.order, amcSync: '1' } },
     };
-    log.push('Added ' + b.title + ' ' + b.local.replace('T', ' ') + ' → ' + endLocal.slice(11) +
+    log.push('Added ' + b.title + ' ' + b.local.replace('T', ' ') + ' \u2192 ' + endLocal.slice(11) +
       ' (order ' + b.order + ', runtime ' + fmtRuntime_(runtime.minutes) + (runtime.estimated ? ', estimated' : '') + ')');
     if (!CONFIG.DRY_RUN) {
       Calendar.Events.insert(ev, calId, { sendUpdates: 'none' });
@@ -263,14 +270,16 @@ function ensureEvent_(calId, tz, b, log) {
   if (CONFIG.REMOVE_GMAIL_EVENTS) removeGmailEvents_(calId, b, log);
 }
 
-function removeOrder_(calId, tz, orderNo, o, log) {
+function removeOrder_(calId, tz, orderNo, o, live, log) {
   findOrderEvents_(calId, orderNo).forEach(function (ev) {
     log.push('Removed cancelled ' + ev.summary + ' (order ' + orderNo + ')');
     if (!CONFIG.DRY_RUN) Calendar.Events.remove(calId, ev.id, { sendUpdates: 'none' });
   });
   const showing = o.booking || o.refunds.filter(function (r) { return r.startMs; })[0];
-  if (showing) removeGmailEvents_(calId, showing, log);
+  if (showing && !live[showKey_(showing)]) removeGmailEvents_(calId, showing, log);
 }
+
+function showKey_(s) { return s.startMs + '|' + norm_(s.title || ''); }
 
 /** Events tagged with the order number, plus older ones that mention "Order <number>". */
 function findOrderEvents_(calId, orderNo) {
@@ -314,11 +323,11 @@ function removeGmailEvents_(calId, showing, log) {
 function describe_(b, runtime, endLocal) {
   const kind = b.entourage ? 'AMC A-List Entourage' : 'AMC';
   const lines = [
-    kind + ' · Order ' + b.order + (b.conf ? ' · Ticket conf. ' + b.conf : ''),
-    [b.auditorium ? 'Auditorium ' + b.auditorium : '', b.seats ? 'Seats ' + b.seats : ''].filter(String).join(' · '),
+    kind + ' \u00b7 Order ' + b.order + (b.conf ? ' \u00b7 Ticket conf. ' + b.conf : ''),
+    [b.auditorium ? 'Auditorium ' + b.auditorium : '', b.seats ? 'Seats ' + b.seats : ''].filter(String).join(' \u00b7 '),
     '',
-    'Showtime is when trailers start; the movie starts ~25–30 min later. Runtime ' + fmtRuntime_(runtime.minutes) +
-      (runtime.estimated ? ' (estimated)' : '') + ' → out ~' + fmt12_(endLocal) + '.',
+    'Showtime is when trailers start; the movie starts ~25\u201330 min later. Runtime ' + fmtRuntime_(runtime.minutes) +
+      (runtime.estimated ? ' (estimated)' : '') + ' \u2192 out ~' + fmt12_(endLocal) + '.',
     '',
     'Added by AMC Calendar Sync. Cancel or refund the order and this event is removed.',
   ];
@@ -376,18 +385,18 @@ function wikidataRuntime_(title) {
   return min > 40 && min < 300 ? min : null;
 }
 
-/** "Spider-Man: (Brand New) Brand New Day" → "Spider-Man: Brand New Day"; drops format tags. */
+/** "Spider-Man: (Brand New) Brand New Day" -> "Spider-Man: Brand New Day"; drops format tags. */
 function cleanTitle(title) {
   return String(title)
     .replace(/\((?:brand new|re-?release|\d{4}|[^)]*anniversary[^)]*)\)/ig, ' ')
-    .replace(/\s*[-:–]\s*(?:the\s+)?(?:imax|dolby|prime|reald|3d|4dx|screenx)(?:\s+experience)?\b.*$/i, '')
+    .replace(/\s*[-:\u2013]\s*(?:the\s+)?(?:imax|dolby|prime|reald|3d|4dx|screenx)(?:\s+experience)?\b.*$/i, '')
     .replace(/\b(?:opening night|early access|fan event|fan first premiere|sneak peek)\b.*$/i, '')
-    .replace(/\s{2,}/g, ' ').replace(/[\s:–-]+$/, '').trim();
+    .replace(/\s{2,}/g, ' ').replace(/[\s:\u2013-]+$/, '').trim();
 }
 
 // --------------------------------------------------------------------- helpers
 
-/** HTML email → trimmed, non-empty lines of text. */
+/** HTML email -> trimmed, non-empty lines of text. */
 function htmlToLines(html) {
   let t = String(html || '')
     .replace(/<!--[\s\S]*?-->/g, ' ')
@@ -397,7 +406,7 @@ function htmlToLines(html) {
     .replace(/<[^>]+>/g, ' ');
   t = t.replace(/&(#x?[0-9a-f]+|[a-z]+);/gi, function (all, code) {
     const named = { nbsp: ' ', amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", zwnj: '', zwj: '',
-      mdash: '—', ndash: '–', trade: '™', reg: '®', copy: '©', rsquo: '’', lsquo: '‘', rdquo: '”', ldquo: '“', hellip: '…' };
+      mdash: '\u2014', ndash: '\u2013', trade: '\u2122', reg: '\u00ae', copy: '\u00a9', rsquo: '\u2019', lsquo: '\u2018', rdquo: '\u201d', ldquo: '\u201c', hellip: '\u2026' };
     if (code[0] === '#') {
       const n = code[1].toLowerCase() === 'x' ? parseInt(code.slice(2), 16) : parseInt(code.slice(1), 10);
       return n === 8209 ? '-' : String.fromCharCode(n);
