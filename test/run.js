@@ -20,9 +20,9 @@ function makeEnv(fixtures, nowIso, calEvents) {
     LockService: { getScriptLock: () => ({ tryLock: () => true, releaseLock() {} }) },
     Session: { getScriptTimeZone: () => 'America/New_York' },
     Utilities: { parseDate: (s, tz) => tzParse(s, tz) },
-    PropertiesService: { getScriptProperties: () => ({ getProperty: k => props[k] || null, setProperty: (k, v) => { props[k] = v; } }) },
+    PropertiesService: { getScriptProperties: () => ({ getProperty: k => props[k] || null, setProperty: (k, v) => { props[k] = v; }, getProperties: () => ({ ...props }), setProperties: o => Object.assign(props, o) }) },
     UrlFetchApp: { fetch: () => { throw new Error('no network in test'); } },
-    GmailApp: { search: () => fixtures.map(f => ({ getMessages: () => [{ getFrom: () => 'AMC Theatres <noreply@email.amctheatres.com>', getDate: () => new Date(f.date), getSubject: () => f.subject, getBody: () => f.html }] })) },
+    GmailApp: { search: () => fixtures.map((f, i) => ({ getMessages: () => [{ getId: () => 'id' + i + '-' + f.subject.length + '-' + f.html.length, getFrom: () => 'AMC Theatres <noreply@email.amctheatres.com>', getDate: () => new Date(f.date), getSubject: () => f.subject, getBody: () => f.html }] })) },
     Calendar: {
       Calendars: { get: () => ({ timeZone: 'America/New_York' }) },
       Events: {

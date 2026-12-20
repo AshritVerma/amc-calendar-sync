@@ -37,8 +37,9 @@ const CONFIG = {
     // 'Avengers: Doomsday': 151,
   },
 
-  // How far back to read AMC emails.
-  LOOKBACK_DAYS: 60,
+  // How far back to read AMC emails. Tickets can be bought (and cancelled) months
+  // before the show, so keep this long. Parsed emails are cached, so it stays fast.
+  LOOKBACK_DAYS: 400,
 
   // Remove Gmail's auto-created event for the same showing.
   REMOVE_GMAIL_EVENTS: true,
@@ -56,6 +57,7 @@ const CONFIG = {
 
 const AMC_SENDER = 'noreply@email.amctheatres.com';
 const TAG_KEY = 'amcOrder';
+const PARSER_VERSION = 1; // bump to re-read cached emails after changing parseAmcEmail
 
 // ---------------------------------------------------------------- entry points
 
@@ -118,21 +120,33 @@ function syncAmc() {
 function collectOrders_(tz) {
   const query = 'from:' + AMC_SENDER + ' newer_than:' + CONFIG.LOOKBACK_DAYS + 'd';
   const messages = [];
-  GmailApp.search(query, 0, 300).forEach(function (thread) {
+  GmailApp.search(query, 0, 500).forEach(function (thread) {
     thread.getMessages().forEach(function (m) {
       if (m.getFrom().toLowerCase().indexOf(AMC_SENDER) !== -1) messages.push(m);
     });
   });
   messages.sort(function (a, b) { return a.getDate() - b.getDate(); });
 
+  // Cache of parsed emails (AMC emails never change), so each run only reads new ones.
+  const props = PropertiesService.getScriptProperties();
+  const all = props.getProperties();
+  const fresh = {};
   const orders = {};
   messages.forEach(function (m) {
-    const parsed = parseAmcEmail(m.getSubject(), m.getBody(), tz);
+    const key = 'msg' + PARSER_VERSION + ':' + m.getId();
+    let parsed;
+    if (key in all) {
+      parsed = all[key] === '-' ? null : JSON.parse(all[key]);
+    } else {
+      parsed = parseAmcEmail(m.getSubject(), m.getBody(), tz);
+      fresh[key] = parsed && parsed.order ? JSON.stringify(parsed) : '-';
+    }
     if (!parsed || !parsed.order) return;
     const o = orders[parsed.order] = orders[parsed.order] || { refunds: [] };
     if (parsed.kind === 'booking') o.booking = parsed;
     else o.refunds.push(parsed);
   });
+  if (!CONFIG.DRY_RUN && Object.keys(fresh).length) props.setProperties(fresh);
   return orders;
 }
 

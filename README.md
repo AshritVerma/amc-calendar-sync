@@ -38,11 +38,11 @@ To see what it would do before it changes anything, run **`preview`** instead of
 | `PRIVATE` | `true` | Make events private |
 | `SHOW_AS_BUSY` | `false` | `false` shows the time as free, like Gmail's own reservation events |
 | `RUN_EVERY_MINUTES` | `10` | 1, 5, 10, 15 or 30. Re-run `setup` after changing it |
-| `LOOKBACK_DAYS` | `60` | How far back to read AMC emails |
+| `LOOKBACK_DAYS` | `400` | How far back to read AMC emails. Keep it long: tickets are often bought, and cancelled, months ahead |
 
 ## How it works
 
-Each run reads emails from `noreply@email.amctheatres.com` from the last 60 days and groups them by AMC order number:
+Each run reads emails from `noreply@email.amctheatres.com` from about the last year and groups them by AMC order number. Each email is parsed once and cached, so runs stay fast:
 
 - **Booking emails** ("Your AMC Order Number …", "Your AMC Entourage Order Number …"): it reads the movie, showtime, theatre, address, auditorium, seats and total, and makes sure there's one calendar event for that order. The event is tagged with the order number in a private field, so it's never touched by mistake.
 - **"Your A-List Reservation Cancelation"**: the order's event is deleted.
