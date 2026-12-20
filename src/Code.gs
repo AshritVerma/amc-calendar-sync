@@ -1,0 +1,444 @@
+/**
+ * AMC Calendar Sync
+ * -----------------
+ * Keeps your Google Calendar in step with your AMC Theatres emails:
+ *   - A booking email (regular, A-List or Entourage) becomes a calendar event that
+ *     starts at the showtime and ends when the movie actually ends
+ *     (showtime + pre-show trailers + the movie's runtime).
+ *   - A cancellation or a full refund email removes that event.
+ *   - Gmail's own auto-added event for the same showing (which can't be edited)
+ *     is removed so you don't see it twice. Turn this off in CONFIG if you prefer.
+ *
+ * It reads only emails from noreply@email.amctheatres.com and only touches
+ * calendar events it can tie to an AMC order number. It never contacts AMC; the
+ * only outside lookups are movie runtimes (TMDB if you add a key, else Wikidata).
+ *
+ * Install: see README.md. In short: paste this file and appsscript.json into a
+ * new Apps Script project, then run setup() once.
+ */
+
+const CONFIG = {
+  // Calendar to write to. 'primary' is your main Google Calendar.
+  CALENDAR_ID: 'primary',
+
+  // AMC's listed showtime is when trailers start; the movie starts 25-30 minutes later.
+  PRESHOW_MINUTES: 30,
+
+  // Used when the runtime can't be looked up.
+  DEFAULT_RUNTIME_MINUTES: 150,
+
+  // Optional: a free TMDB API key (v3 key or v4 read access token) from
+  // https://www.themoviedb.org/settings/api for automatic runtimes.
+  // Without one, events use DEFAULT_RUNTIME_MINUTES unless listed in RUNTIME_OVERRIDES.
+  TMDB_API_KEY: '',
+
+  // Exact runtimes (minutes) by movie title as AMC writes it. Wins over TMDB.
+  RUNTIME_OVERRIDES: {
+    // 'Avengers: Doomsday': 151,
+  },
+
+  // How far back to read AMC emails.
+  LOOKBACK_DAYS: 60,
+
+  // Remove Gmail's auto-created event for the same showing.
+  REMOVE_GMAIL_EVENTS: true,
+
+  // Event settings.
+  PRIVATE: true,       // visibility: private
+  SHOW_AS_BUSY: false, // false = "free", like Gmail's own reservation events
+
+  // How often the sync runs (1, 5, 10, 15 or 30 minutes).
+  RUN_EVERY_MINUTES: 10,
+
+  // true = only log what would change; nothing is written.
+  DRY_RUN: false,
+};
+
+const AMC_SENDER = 'noreply@email.amctheatres.com';
+const TAG_KEY = 'amcOrder';
+
+// ---------------------------------------------------------------- entry points
+
+/** Run once: installs the timer and does a first sync. */
+function setup() {
+  uninstall();
+  ScriptApp.newTrigger('syncAmc').timeBased().everyMinutes(CONFIG.RUN_EVERY_MINUTES).create();
+  syncAmc();
+  console.log('AMC Calendar Sync installed: runs every ' + CONFIG.RUN_EVERY_MINUTES + ' minutes.');
+}
+
+/** Stops the automatic sync. Your calendar events stay as they are. */
+function uninstall() {
+  ScriptApp.getProjectTriggers()
+    .filter(function (t) { return t.getHandlerFunction() === 'syncAmc'; })
+    .forEach(function (t) { ScriptApp.deleteTrigger(t); });
+}
+
+/** Shows what a sync would do, without changing anything. */
+function preview() {
+  CONFIG.DRY_RUN = true;
+  syncAmc();
+}
+
+/** The sync itself. Safe to run any number of times. */
+function syncAmc() {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(1000)) return;
+  try {
+    const calId = CONFIG.CALENDAR_ID;
+    const tz = Calendar.Calendars.get(calId).timeZone || Session.getScriptTimeZone();
+    const orders = collectOrders_(tz);
+    const now = Date.now();
+    const log = [];
+
+    Object.keys(orders).forEach(function (orderNo) {
+      const o = orders[orderNo];
+      if (isCancelled_(o)) {
+        removeOrder_(calId, tz, orderNo, o, log);
+      } else if (o.booking && o.booking.startMs > now - 6 * 3600 * 1000) {
+        ensureEvent_(calId, tz, o.booking, log);
+      }
+    });
+
+    console.log(log.length ? log.join('\n') : 'No AMC changes.');
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+// ------------------------------------------------------------- reading emails
+
+function collectOrders_(tz) {
+  const query = 'from:' + AMC_SENDER + ' newer_than:' + CONFIG.LOOKBACK_DAYS + 'd';
+  const messages = [];
+  GmailApp.search(query, 0, 300).forEach(function (thread) {
+    thread.getMessages().forEach(function (m) {
+      if (m.getFrom().toLowerCase().indexOf(AMC_SENDER) !== -1) messages.push(m);
+    });
+  });
+  messages.sort(function (a, b) { return a.getDate() - b.getDate(); });
+
+  const orders = {};
+  messages.forEach(function (m) {
+    const parsed = parseAmcEmail(m.getSubject(), m.getBody(), tz);
+    if (!parsed || !parsed.order) return;
+    const o = orders[parsed.order] = orders[parsed.order] || { refunds: [] };
+    if (parsed.kind === 'booking') o.booking = parsed;
+    else o.refunds.push(parsed);
+  });
+  return orders;
+}
+
+/**
+ * Parses one AMC email. Returns
+ *   {kind:'booking', order, conf, title, theatre, address, auditorium, seats, total,
+ *    entourage, local:'YYYY-MM-DDTHH:mm:00', startMs}
+ *   {kind:'cancel'|'refund', order, conf, title, local, startMs, amount}
+ * or null for any other AMC email (marketing, A-List billing, ...).
+ */
+function parseAmcEmail(subject, html, tz) {
+  subject = subject || '';
+  const lines = htmlToLines(html);
+  const isCancel = /cancel+ation/i.test(subject);
+  const isRefund = /refund receipt/i.test(subject);
+  const isBooking = !isCancel && !isRefund && /order number\s*\d+|reservation/i.test(subject);
+
+  if (isCancel || isRefund) {
+    const order = digits_(after_(lines, /^Order Number:?/i));
+    if (!order) return null;
+    const r = { kind: isCancel ? 'cancel' : 'refund', order: order,
+      conf: digits_(after_(lines, /^Confirmation #:?/i)) };
+    // AMC's refund emails repeat their totals in several blocks with differing numbers;
+    // the largest refunded amount is the order-level figure.
+    const amounts = [];
+    lines.forEach(function (l) {
+      if (/^(Refund Ticket Amount|Total Amount Refunded)|refunded to/i.test(l)) {
+        (l.match(/\$\s*[\d,]+\.\d{2}/g) || []).forEach(function (a) { amounts.push(parseFloat(a.replace(/[$,\s]/g, ''))); });
+      }
+    });
+    r.amount = amounts.length ? Math.max.apply(null, amounts) : null;
+    // "Avengers: Doomsday" / "12/22/2026 22:15"
+    for (let i = 1; i < lines.length; i++) {
+      const m = lines[i].match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})\s+(\d{1,2}):(\d{2})$/);
+      if (m) {
+        r.title = lines[i - 1];
+        r.local = isoLocal_(+m[3], +m[1], +m[2], +m[4], +m[5]);
+        r.startMs = toMs_(r.local, tz);
+        break;
+      }
+    }
+    return r;
+  }
+
+  if (!isBooking) return null;
+  const order = digits_((subject.match(/Order Number\s*(\d+)/i) || [])[1] || after_(lines, /^Order Number:?/i));
+  if (!order) return null;
+
+  // "Avengers: Doomsday" / "6:30 PM 12/19/2026" / "AMC South Bay Center 12"
+  let idx = -1, m = null;
+  for (let i = 1; i < lines.length; i++) {
+    m = lines[i].match(/^(\d{1,2}):(\d{2})\s*([AP])M\s+(\d{1,2})\/(\d{1,2})\/(\d{4})$/i);
+    if (m) { idx = i; break; }
+  }
+  if (idx < 0) return null;
+  let hour = +m[1] % 12;
+  if (m[3].toUpperCase() === 'P') hour += 12;
+  const b = {
+    kind: 'booking',
+    order: order,
+    entourage: /entourage/i.test(subject),
+    conf: digits_(after_(lines, /^Ticket Confirmation#?:?/i)),
+    title: lines[idx - 1],
+    theatre: lines[idx + 1] || '',
+    auditorium: after_(lines, /^Auditorium:?/i),
+    seats: after_(lines, /^Reserved Seats:?/i),
+    total: parseFloat((after_(lines, /^Total Amount:?/i) || '').replace(/[^0-9.]/g, '')) || 0,
+  };
+  b.local = isoLocal_(+m[6], +m[4], +m[5], hour, +m[2]);
+  b.startMs = toMs_(b.local, tz);
+
+  // Street address: the theatre name appears again under "Theatre Information".
+  const ti = lines.findIndex(function (l) { return /^Theatre Information$/i.test(l); });
+  if (ti >= 0) {
+    for (let j = ti + 1; j < Math.min(lines.length - 2, ti + 6); j++) {
+      if (lines[j] === b.theatre && /,\s*[A-Z]{2}\s+\d{5}/.test(lines[j + 2])) {
+        b.address = lines[j + 1] + ', ' + lines[j + 2];
+        break;
+      }
+    }
+  }
+  return b;
+}
+
+function isCancelled_(o) {
+  return o.refunds.some(function (r) {
+    if (r.kind === 'cancel') return true;
+    // A refund receipt cancels the showing only when it covers the whole order.
+    if (!o.booking || r.amount == null) return true;
+    return r.amount >= o.booking.total - 0.01;
+  });
+}
+
+// ----------------------------------------------------------- writing calendar
+
+function ensureEvent_(calId, tz, b, log) {
+  const existing = findOrderEvents_(calId, b.order);
+  const props = PropertiesService.getScriptProperties();
+
+  if (!existing.length) {
+    if (props.getProperty('created:' + b.order)) return; // you deleted it yourself; leave it gone
+    const runtime = runtimeFor_(b.title);
+    const endLocal = addMinutes_(b.local, CONFIG.PRESHOW_MINUTES + runtime.minutes);
+    const ev = {
+      summary: b.title,
+      location: [b.theatre, b.address].filter(String).join(', '),
+      description: describe_(b, runtime, endLocal),
+      start: { dateTime: b.local, timeZone: tz },
+      end: { dateTime: endLocal, timeZone: tz },
+      visibility: CONFIG.PRIVATE ? 'private' : 'default',
+      transparency: CONFIG.SHOW_AS_BUSY ? 'opaque' : 'transparent',
+      reminders: { useDefault: true },
+      extendedProperties: { private: { amcOrder: b.order, amcSync: '1' } },
+    };
+    log.push('Added ' + b.title + ' ' + b.local.replace('T', ' ') + ' → ' + endLocal.slice(11) +
+      ' (order ' + b.order + ', runtime ' + fmtRuntime_(runtime.minutes) + (runtime.estimated ? ', estimated' : '') + ')');
+    if (!CONFIG.DRY_RUN) {
+      Calendar.Events.insert(ev, calId, { sendUpdates: 'none' });
+      props.setProperty('created:' + b.order, String(Date.now()));
+    }
+  } else {
+    // Adopt events made before this tool (matched by "Order <number>" in the description).
+    existing.forEach(function (ev) {
+      const p = (ev.extendedProperties && ev.extendedProperties.private) || {};
+      if (p[TAG_KEY] !== b.order) {
+        log.push('Linked existing event "' + ev.summary + '" to order ' + b.order);
+        if (!CONFIG.DRY_RUN) {
+          Calendar.Events.patch({ extendedProperties: { private: { amcOrder: b.order } } }, calId, ev.id, { sendUpdates: 'none' });
+          props.setProperty('created:' + b.order, String(Date.now()));
+        }
+      }
+    });
+  }
+
+  if (CONFIG.REMOVE_GMAIL_EVENTS) removeGmailEvents_(calId, b, log);
+}
+
+function removeOrder_(calId, tz, orderNo, o, log) {
+  findOrderEvents_(calId, orderNo).forEach(function (ev) {
+    log.push('Removed cancelled ' + ev.summary + ' (order ' + orderNo + ')');
+    if (!CONFIG.DRY_RUN) Calendar.Events.remove(calId, ev.id, { sendUpdates: 'none' });
+  });
+  const showing = o.booking || o.refunds.filter(function (r) { return r.startMs; })[0];
+  if (showing) removeGmailEvents_(calId, showing, log);
+}
+
+/** Events tagged with the order number, plus older ones that mention "Order <number>". */
+function findOrderEvents_(calId, orderNo) {
+  const seen = {}, out = [];
+  function add(items) {
+    (items || []).forEach(function (ev) {
+      if (!seen[ev.id] && ev.status !== 'cancelled') { seen[ev.id] = 1; out.push(ev); }
+    });
+  }
+  add(Calendar.Events.list(calId, { privateExtendedProperty: TAG_KEY + '=' + orderNo, maxResults: 20 }).items);
+  const since = new Date(Date.now() - CONFIG.LOOKBACK_DAYS * 86400000).toISOString();
+  add((Calendar.Events.list(calId, { q: orderNo, timeMin: since, singleEvents: true, maxResults: 20 }).items || [])
+    .filter(function (ev) {
+      return ev.eventType !== 'fromGmail' && new RegExp('Order\\s*#?\\s*' + orderNo + '\\b').test(ev.description || '');
+    }));
+  return out;
+}
+
+/** Gmail's own auto-added event for the same showing (same start time, same movie). */
+function removeGmailEvents_(calId, showing, log) {
+  if (!showing.startMs) return;
+  const items = Calendar.Events.list(calId, {
+    timeMin: new Date(showing.startMs - 60000).toISOString(),
+    timeMax: new Date(showing.startMs + 60000).toISOString(),
+    eventTypes: ['fromGmail'], singleEvents: true, maxResults: 20,
+  }).items || [];
+  const want = norm_(showing.title || '');
+  items.forEach(function (ev) {
+    const start = new Date(ev.start.dateTime || ev.start.date).getTime();
+    if (Math.abs(start - showing.startMs) > 60000) return;
+    const name = norm_(ev.summary || '');
+    if (want && name.indexOf(want) === -1 && want.indexOf(name) === -1) return;
+    log.push('Removed Gmail duplicate of ' + ev.summary);
+    if (!CONFIG.DRY_RUN) {
+      try { Calendar.Events.remove(calId, ev.id, { sendUpdates: 'none' }); }
+      catch (e) { log.push('  (Google would not remove it: ' + e.message + ')'); }
+    }
+  });
+}
+
+function describe_(b, runtime, endLocal) {
+  const kind = b.entourage ? 'AMC A-List Entourage' : 'AMC';
+  const lines = [
+    kind + ' · Order ' + b.order + (b.conf ? ' · Ticket conf. ' + b.conf : ''),
+    [b.auditorium ? 'Auditorium ' + b.auditorium : '', b.seats ? 'Seats ' + b.seats : ''].filter(String).join(' · '),
+    '',
+    'Showtime is when trailers start; the movie starts ~25–30 min later. Runtime ' + fmtRuntime_(runtime.minutes) +
+      (runtime.estimated ? ' (estimated)' : '') + ' → out ~' + fmt12_(endLocal) + '.',
+    '',
+    'Added by AMC Calendar Sync. Cancel or refund the order and this event is removed.',
+  ];
+  return lines.join('\n').replace(/\n{3,}/g, '\n\n');
+}
+
+// --------------------------------------------------------------------- runtime
+
+function runtimeFor_(title) {
+  if (CONFIG.RUNTIME_OVERRIDES[title]) return { minutes: CONFIG.RUNTIME_OVERRIDES[title], estimated: false };
+  const props = PropertiesService.getScriptProperties();
+  const cached = props.getProperty('rt:' + title);
+  if (cached) return { minutes: +cached, estimated: false };
+  let found = null;
+  try { found = tmdbRuntime_(title) || wikidataRuntime_(title); } catch (e) { console.log('Runtime lookup failed: ' + e.message); }
+  if (found) {
+    props.setProperty('rt:' + title, String(found));
+    return { minutes: found, estimated: false };
+  }
+  return { minutes: CONFIG.DEFAULT_RUNTIME_MINUTES, estimated: true };
+}
+
+function tmdbRuntime_(title) {
+  const key = CONFIG.TMDB_API_KEY;
+  if (!key) return null;
+  const bearer = key.length > 40;
+  function get(path, params) {
+    const qs = Object.keys(params).map(function (k) { return k + '=' + encodeURIComponent(params[k]); });
+    if (!bearer) qs.push('api_key=' + encodeURIComponent(key));
+    const res = UrlFetchApp.fetch('https://api.themoviedb.org/3' + path + '?' + qs.join('&'), {
+      muteHttpExceptions: true,
+      headers: bearer ? { Authorization: 'Bearer ' + key } : {},
+    });
+    return res.getResponseCode() === 200 ? JSON.parse(res.getContentText()) : null;
+  }
+  const res = get('/search/movie', { query: cleanTitle(title), include_adult: 'false' });
+  const hit = res && res.results && res.results[0];
+  if (!hit) return null;
+  const movie = get('/movie/' + hit.id, {});
+  return movie && movie.runtime ? movie.runtime : null;
+}
+
+/** Keyless fallback: Wikidata's "duration" for the newest film with this exact English title. */
+function wikidataRuntime_(title) {
+  const name = cleanTitle(title).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  const sparql = 'SELECT ?dur ?date WHERE { ?film wdt:P31 wd:Q11424; rdfs:label "' + name + '"@en; ' +
+    'p:P2047/psv:P2047 [wikibase:quantityAmount ?dur; wikibase:quantityUnit wd:Q7727]. ' +
+    'OPTIONAL { ?film wdt:P577 ?date } } ORDER BY DESC(?date) LIMIT 1';
+  const res = UrlFetchApp.fetch('https://query.wikidata.org/sparql?format=json&query=' + encodeURIComponent(sparql), {
+    muteHttpExceptions: true, headers: { 'User-Agent': 'amc-calendar-sync (Google Apps Script)' },
+  });
+  if (res.getResponseCode() !== 200) return null;
+  const row = JSON.parse(res.getContentText()).results.bindings[0];
+  const min = row ? Math.round(parseFloat(row.dur.value)) : 0;
+  return min > 40 && min < 300 ? min : null;
+}
+
+/** "Spider-Man: (Brand New) Brand New Day" → "Spider-Man: Brand New Day"; drops format tags. */
+function cleanTitle(title) {
+  return String(title)
+    .replace(/\((?:brand new|re-?release|\d{4}|[^)]*anniversary[^)]*)\)/ig, ' ')
+    .replace(/\s*[-:–]\s*(?:the\s+)?(?:imax|dolby|prime|reald|3d|4dx|screenx)(?:\s+experience)?\b.*$/i, '')
+    .replace(/\b(?:opening night|early access|fan event|fan first premiere|sneak peek)\b.*$/i, '')
+    .replace(/\s{2,}/g, ' ').replace(/[\s:–-]+$/, '').trim();
+}
+
+// --------------------------------------------------------------------- helpers
+
+/** HTML email → trimmed, non-empty lines of text. */
+function htmlToLines(html) {
+  let t = String(html || '')
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<(style|script|head|title)\b[\s\S]*?<\/\1>/gi, ' ')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(p|div|td|th|tr|li|h[1-6]|table|tbody|center)>/gi, '\n')
+    .replace(/<[^>]+>/g, ' ');
+  t = t.replace(/&(#x?[0-9a-f]+|[a-z]+);/gi, function (all, code) {
+    const named = { nbsp: ' ', amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", zwnj: '', zwj: '',
+      mdash: '—', ndash: '–', trade: '™', reg: '®', copy: '©', rsquo: '’', lsquo: '‘', rdquo: '”', ldquo: '“', hellip: '…' };
+    if (code[0] === '#') {
+      const n = code[1].toLowerCase() === 'x' ? parseInt(code.slice(2), 16) : parseInt(code.slice(1), 10);
+      return n === 8209 ? '-' : String.fromCharCode(n);
+    }
+    const k = code.toLowerCase();
+    return k in named ? named[k] : all;
+  });
+  return t.split('\n')
+    .map(function (s) { return s.replace(/[\s\u200b-\u200d\u00a0\ufeff]+/g, ' ').trim(); })
+    .filter(Boolean);
+}
+
+/** Value after a label: rest of the same line, or the next line. */
+function after_(lines, labelRe) {
+  for (let i = 0; i < lines.length; i++) {
+    const m = lines[i].match(labelRe);
+    if (m) {
+      const rest = lines[i].slice(m.index + m[0].length).replace(/^[:\s]+/, '').trim();
+      return rest || lines[i + 1] || '';
+    }
+  }
+  return '';
+}
+
+function digits_(s) { const m = String(s || '').match(/\d{6,}/); return m ? m[0] : ''; }
+function pad_(n) { return (n < 10 ? '0' : '') + n; }
+function isoLocal_(y, mo, d, h, mi) { return y + '-' + pad_(mo) + '-' + pad_(d) + 'T' + pad_(h) + ':' + pad_(mi) + ':00'; }
+
+function addMinutes_(local, minutes) {
+  const p = local.match(/(\d+)-(\d+)-(\d+)T(\d+):(\d+)/);
+  const t = new Date(Date.UTC(+p[1], +p[2] - 1, +p[3], +p[4], +p[5]) + minutes * 60000);
+  return isoLocal_(t.getUTCFullYear(), t.getUTCMonth() + 1, t.getUTCDate(), t.getUTCHours(), t.getUTCMinutes());
+}
+
+function toMs_(local, tz) {
+  return Utilities.parseDate(local, tz, "yyyy-MM-dd'T'HH:mm:ss").getTime();
+}
+
+function fmtRuntime_(min) { return Math.floor(min / 60) + 'h ' + (min % 60) + 'm'; }
+function fmt12_(local) {
+  const h = +local.slice(11, 13), m = local.slice(14, 16);
+  return ((h % 12) || 12) + ':' + m + (h < 12 ? ' AM' : ' PM');
+}
+function norm_(s) { return String(s).toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim(); }
