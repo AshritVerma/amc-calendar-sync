@@ -101,8 +101,13 @@ function syncAmc() {
       if (o.booking && !isCancelled_(o)) live[showKey_(o.booking)] = true;
     });
 
+    // Only showings from the last week onward need calendar work; older ones are history.
+    const since = now - 7 * 86400000;
     Object.keys(orders).forEach(function (orderNo) {
       const o = orders[orderNo];
+      const when = (o.booking && o.booking.startMs) ||
+        (o.refunds.filter(function (r) { return r.startMs; })[0] || {}).startMs;
+      if (when && when < since) return;
       if (isCancelled_(o)) {
         removeOrder_(calId, tz, orderNo, o, live, log);
       } else if (o.booking && o.booking.startMs > now - 6 * 3600 * 1000) {
