@@ -28,8 +28,9 @@ const CONFIG = {
   DEFAULT_RUNTIME_MINUTES: 150,
 
   // Optional: a free TMDB API key (v3 key or v4 read access token) from
-  // https://www.themoviedb.org/settings/api for automatic runtimes.
-  // Without one, events use DEFAULT_RUNTIME_MINUTES unless listed in RUNTIME_OVERRIDES.
+  // https://www.themoviedb.org/settings/api for the most accurate runtimes.
+  // Better: leave this empty and add it under Project Settings > Script Properties
+  // as TMDB_API_KEY, so the key never sits in your code.
   TMDB_API_KEY: '',
 
   // Exact runtimes (minutes) by movie title as AMC writes it. Wins over TMDB.
@@ -365,7 +366,7 @@ function runtimeFor_(title) {
 }
 
 function tmdbRuntime_(title) {
-  const key = CONFIG.TMDB_API_KEY;
+  const key = CONFIG.TMDB_API_KEY || PropertiesService.getScriptProperties().getProperty('TMDB_API_KEY');
   if (!key) return null;
   const bearer = key.length > 40;
   function get(path, params) {

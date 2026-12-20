@@ -31,7 +31,7 @@ To see what it would do before it changes anything, run **`preview`** instead of
 |---|---|---|
 | `CALENDAR_ID` | `'primary'` | Calendar to write to |
 | `PRESHOW_MINUTES` | `30` | Trailers before the movie. AMC says the film starts 25–30 min after the listed time |
-| `TMDB_API_KEY` | `''` | Optional free [TMDB key](https://www.themoviedb.org/settings/api) for more accurate runtimes |
+| `TMDB_API_KEY` | `''` | Optional free [TMDB key](https://www.themoviedb.org/settings/api) for more accurate runtimes. Safer: leave it empty and add it in **Project Settings → Script Properties** as `TMDB_API_KEY` |
 | `RUNTIME_OVERRIDES` | `{}` | Exact runtimes by title, e.g. `{'Avengers: Doomsday': 151}` |
 | `DEFAULT_RUNTIME_MINUTES` | `150` | Used when no runtime is found. The event says "(estimated)" |
 | `REMOVE_GMAIL_EVENTS` | `true` | Remove Gmail's uneditable duplicate event |
