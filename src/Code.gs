@@ -129,7 +129,7 @@ function collectOrders_(tz) {
   messages.sort(function (a, b) { return a.getDate() - b.getDate(); });
 
   // Cache of parsed emails (AMC emails never change), so each run only reads new ones.
-  const props = PropertiesService.getScriptProperties();
+  const props = store_();
   const all = props.getProperties();
   const fresh = {};
   const orders = {};
@@ -245,7 +245,7 @@ function isCancelled_(o) {
 
 function ensureEvent_(calId, tz, b, log) {
   const existing = findOrderEvents_(calId, b.order);
-  const props = PropertiesService.getScriptProperties();
+  const props = store_();
 
   if (!existing.length) {
     if (props.getProperty('created:' + b.order)) return; // you deleted it yourself; leave it gone
@@ -353,7 +353,7 @@ function describe_(b, runtime, endLocal) {
 
 function runtimeFor_(title) {
   if (CONFIG.RUNTIME_OVERRIDES[title]) return { minutes: CONFIG.RUNTIME_OVERRIDES[title], estimated: false };
-  const props = PropertiesService.getScriptProperties();
+  const props = store_();
   const cached = props.getProperty('rt:' + title);
   if (cached) return { minutes: +cached, estimated: false };
   let found = null;
@@ -433,6 +433,26 @@ function cleanTitle(title) {
 }
 
 // --------------------------------------------------------------------- helpers
+
+/**
+ * The script's own bookkeeping (parsed-email cache, runtimes, events it made) lives in
+ * User Properties, so Project Settings > Script Properties stays free for your settings
+ * such as TMDB_API_KEY. Older versions kept it in Script Properties; move it once.
+ */
+function store_() {
+  const user = PropertiesService.getUserProperties();
+  if (!store_.migrated) {
+    store_.migrated = true;
+    const sp = PropertiesService.getScriptProperties();
+    const old = sp.getProperties(), move = {};
+    Object.keys(old).forEach(function (k) { if (/^(msg\d*:|created:|rt:)/.test(k)) move[k] = old[k]; });
+    if (Object.keys(move).length) {
+      user.setProperties(move);
+      Object.keys(move).forEach(function (k) { sp.deleteProperty(k); });
+    }
+  }
+  return user;
+}
 
 /** HTML email -> trimmed, non-empty lines of text. */
 function htmlToLines(html) {
