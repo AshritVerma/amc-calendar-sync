@@ -11,7 +11,7 @@
  *
  * It reads only emails from noreply@email.amctheatres.com and only touches
  * calendar events it can tie to an AMC order number. It never contacts AMC; the
- * only outside lookups are movie runtimes (TMDB if you add a key, else Wikidata).
+ * only outside lookups are movie runtimes (TMDB if you add a key, else Wikipedia/Wikidata).
  *
  * Install: see README.md. In short: paste this file and appsscript.json into a
  * new Apps Script project, then run setup() once.
@@ -342,7 +342,7 @@ function runtimeFor_(title) {
   const cached = props.getProperty('rt:' + title);
   if (cached) return { minutes: +cached, estimated: false };
   let found = null;
-  try { found = tmdbRuntime_(title) || wikidataRuntime_(title); } catch (e) { console.log('Runtime lookup failed: ' + e.message); }
+  try { found = tmdbRuntime_(title) || wikipediaRuntime_(title) || wikidataRuntime_(title); } catch (e) { console.log('Runtime lookup failed: ' + e.message); }
   if (found) {
     props.setProperty('rt:' + title, String(found));
     return { minutes: found, estimated: false };
@@ -368,6 +368,29 @@ function tmdbRuntime_(title) {
   if (!hit) return null;
   const movie = get('/movie/' + hit.id, {});
   return movie && movie.runtime ? movie.runtime : null;
+}
+
+/** Keyless: the "Running time" in the film's English Wikipedia infobox. */
+function wikipediaRuntime_(title) {
+  const want = cleanTitle(title);
+  const api = 'https://en.wikipedia.org/w/api.php?format=json&';
+  const get = function (qs) {
+    const res = UrlFetchApp.fetch(api + qs, { muteHttpExceptions: true, headers: { 'User-Agent': 'amc-calendar-sync (Google Apps Script)' } });
+    return res.getResponseCode() === 200 ? JSON.parse(res.getContentText()) : null;
+  };
+  const s = get('action=query&list=search&srlimit=5&srsearch=' + encodeURIComponent(want + ' film'));
+  const hits = (s && s.query && s.query.search) || [];
+  for (let i = 0; i < hits.length; i++) {
+    const page = hits[i].title;
+    if (norm_(page.replace(/\s*\([^)]*film\)$/i, '')) !== norm_(want)) continue;
+    const p = get('action=parse&prop=wikitext&redirects=1&page=' + encodeURIComponent(page));
+    const wt = p && p.parse && p.parse.wikitext && p.parse.wikitext['*'];
+    if (!wt || !/\{\{\s*Infobox film/i.test(wt)) continue;
+    const line = (wt.match(/\|\s*runtime\s*=\s*([^\n]*)/i) || [])[1] || '';
+    const n = line.replace(/<ref[\s\S]*?(<\/ref>|\/>)/gi, '').match(/(\d{2,3})/);
+    if (n && +n[1] > 40 && +n[1] < 300) return +n[1];
+  }
+  return null;
 }
 
 /** Keyless fallback: Wikidata's "duration" for the newest film with this exact English title. */

@@ -48,7 +48,7 @@ Each run reads emails from `noreply@email.amctheatres.com` from the last 60 days
 - **"Your A-List Reservation Cancelation"**: the order's event is deleted.
 - **"Your Refund Receipt"**: the event is deleted if the refund covers the whole order. A partial refund, such as one ticket out of two, leaves it in place.
 
-Runtimes come from `RUNTIME_OVERRIDES`, then TMDB (if you added a key), then Wikidata (no key needed), and otherwise `DEFAULT_RUNTIME_MINUTES`.
+Runtimes come from `RUNTIME_OVERRIDES`, then TMDB (if you added a key), then the film's Wikipedia page and Wikidata (no key needed), and otherwise `DEFAULT_RUNTIME_MINUTES`.
 
 A few more details:
 
@@ -62,7 +62,7 @@ A few more details:
 | Read Gmail (read-only) | To read AMC's booking and cancellation emails. It searches only for AMC's sender address |
 | Google Calendar | To add, update and remove the movie events |
 | Run on a schedule | The 10-minute timer |
-| Connect to external services | Runtime lookups on TMDB and Wikidata. Only the movie title is sent |
+| Connect to external services | Runtime lookups on TMDB, Wikipedia and Wikidata. Only the movie title is sent |
 
 It can't send email, and it never contacts AMC.
 
@@ -70,7 +70,7 @@ It can't send email, and it never contacts AMC.
 
 - Showtimes are read in your calendar's time zone. If you book a theatre in another time zone, check the event.
 - It depends on the layout of AMC's emails. If AMC redesigns them, parsing may break and runs will report "No AMC changes." Please open an issue with an anonymized copy of the email.
-- New releases sometimes aren't on Wikidata yet. Add a TMDB key or an override for exact runtimes.
+- Wikipedia and Wikidata list a film's original runtime, so re-releases and extended cuts can be a few minutes off. Brand-new films may not be listed yet. Add a TMDB key or an override for exact runtimes.
 
 ## Development
 
